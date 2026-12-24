@@ -12,10 +12,10 @@ import { loadCredentials } from "./credentials.js";
 import { info } from "../utils/output.js";
 
 /**
- * Read image dimensions from file header bytes (PNG, JPEG, GIF).
+ * Read image dimensions from file header bytes (PNG, JPEG, GIF, WebP).
  * Returns { width, height, size } or null on failure.
  */
-async function readImageMetadata(filePath) {
+export async function readImageMetadata(filePath) {
     const stat = await fs.promises.stat(filePath);
     const buf = Buffer.alloc(32);
     const fh = await fs.promises.open(filePath, "r");
@@ -37,6 +37,21 @@ async function readImageMetadata(filePath) {
     else if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
         width = buf.readUInt16LE(6);
         height = buf.readUInt16LE(8);
+    }
+    // WebP: "RIFF"...."WEBP", then one of three chunk kinds, each with its own place for the size
+    else if (buf.toString("latin1", 0, 4) === "RIFF" && buf.toString("latin1", 8, 12) === "WEBP") {
+        const kind = buf.toString("latin1", 12, 16);
+        if (kind === "VP8X") {
+            width = buf.readUIntLE(24, 3) + 1;
+            height = buf.readUIntLE(27, 3) + 1;
+        } else if (kind === "VP8 " && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+            width = buf.readUInt16LE(26) & 0x3fff;
+            height = buf.readUInt16LE(28) & 0x3fff;
+        } else if (kind === "VP8L" && buf[20] === 0x2f) {
+            const bits = buf.readUInt32LE(21);
+            width = (bits & 0x3fff) + 1;
+            height = ((bits >>> 14) & 0x3fff) + 1;
+        }
     }
     // JPEG: 0xFFD8 — scan segments via file handle to avoid loading entire file
     else if (buf[0] === 0xff && buf[1] === 0xd8) {
