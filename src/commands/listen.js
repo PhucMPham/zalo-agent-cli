@@ -9,6 +9,7 @@ import { getApi, autoLogin, clearSession } from "../core/zalo-client.js";
 import { success, error, info, warning } from "../utils/output.js";
 import { startControlServer } from "../utils/control-server.js";
 import { extractReplyTo } from "../mcp/message-normalize.js";
+import { pickMissed, forgetOld, messageTime } from "../utils/missed-messages.js";
 
 /** Thread types matching zca-js ThreadType enum */
 const THREAD_USER = 0;
@@ -30,6 +31,9 @@ const FRIEND_REQUEST_TYPE = 2;
 /** Zalo close code for duplicate web session */
 const CLOSE_DUPLICATE = 3000;
 
+/** Exit code when Zalo stops answering on an open socket (--backfill): the supervisor restarts the listener. */
+const EXIT_STALLED = 2;
+
 export function registerListenCommand(program) {
     program
         .command("listen")
@@ -47,6 +51,11 @@ export function registerListenCommand(program) {
         .option("--auto-accept", "Auto-accept incoming friend requests")
         .option("--save <dir>", "Save messages locally as JSONL files (one file per thread, e.g. --save ./zalo-logs)")
         .option(
+            "--backfill <minutes>",
+            "Also emit messages missed while disconnected or restarting (each has backfill: true), no older than this many minutes. The listener asks Zalo for the newest messages on its own socket at every connect and every --backfill-every seconds, and exits with code 2 when Zalo stops answering, so run it under a supervisor that restarts it",
+        )
+        .option("--backfill-every <seconds>", "Seconds between the checks of --backfill", "120")
+        .option(
             "--control-port <port>",
             "Serve POST /send-file on 127.0.0.1:<port> so files send through this listener (needed for non-image files)",
         )
@@ -57,6 +66,15 @@ export function registerListenCommand(program) {
             let eventCount = 0;
             let shuttingDown = false;
             const enabledEvents = new Set(opts.events.split(",").map((e) => e.trim()));
+            const backfillMs = opts.backfill === undefined ? 0 : Number(opts.backfill) * 60_000;
+            const backfillEveryMs = Number(opts.backfillEvery) * 1000;
+            if (opts.backfill !== undefined && !(backfillMs > 0 && backfillEveryMs >= 10_000)) {
+                error("Invalid --backfill (minutes, above 0) or --backfill-every (seconds, 10 or more)");
+                process.exit(1);
+            }
+            /** msgId -> time of every message emitted, so a missed-message check never emits one twice. */
+            const seen = new Map();
+            let lastAnswerAt = Date.now();
 
             function uptime() {
                 const s = Math.floor((Date.now() - startTime) / 1000);
@@ -111,11 +129,20 @@ export function registerListenCommand(program) {
                 postWebhook(data);
             }
 
+            function askForMissed(api) {
+                try {
+                    api.listener.requestOldMessages(THREAD_USER);
+                    api.listener.requestOldMessages(THREAD_GROUP);
+                } catch (e) {
+                    console.error(`[listen] Missed-message check failed: ${e.message}`);
+                }
+            }
+
             /** Attach ALL handlers (data + lifecycle) to current API listener */
             function attachAllHandlers(api) {
                 // --- Message events ---
                 if (enabledEvents.has("message")) {
-                    api.listener.on("message", async (msg) => {
+                    const onMessage = (msg, backfill) => {
                         if (opts.filter === "user" && msg.type !== THREAD_USER) return;
                         if (opts.filter === "group" && msg.type !== THREAD_GROUP) return;
                         if (!opts.self && msg.isSelf) return;
@@ -147,14 +174,35 @@ export function registerListenCommand(program) {
                             msgType,
                             content: rawContent,
                             replyTo: extractReplyTo(msg),
+                            ts: messageTime(msg) || null,
+                            ...(backfill ? { backfill: true } : {}),
                         };
                         const dir = msg.isSelf ? "→" : "←";
                         const typeLabel = msg.type === THREAD_USER ? "DM" : "GR";
                         emitEvent(
                             data,
-                            `${dir} [${typeLabel}] [${msg.threadId}] ${displayContent}  (msgId: ${msg.data.msgId})`,
+                            `${dir} [${typeLabel}] [${msg.threadId}] ${displayContent}  (msgId: ${msg.data.msgId})${backfill ? " (missed)" : ""}`,
                         );
+                    };
+                    api.listener.on("message", (msg) => {
+                        if (msg?.data?.msgId) seen.set(String(msg.data.msgId), messageTime(msg) || Date.now());
+                        onMessage(msg, false);
                     });
+                    if (backfillMs) {
+                        // Zalo's answer to requestOldMessages: the newest messages of one thread type. What was not
+                        // emitted live was missed (a restart, a reconnect, a push Zalo never sent).
+                        // ponytail: one page per check; a gap with more messages than a page loses the oldest. Page
+                        // back with lastMsgId if that happens.
+                        api.listener.on("old_messages", (messages) => {
+                            lastAnswerAt = Date.now();
+                            for (const msg of pickMissed(messages, seen, Date.now() - backfillMs)) onMessage(msg, true);
+                        });
+                        // The cipher key arrives right after a connect; old messages cannot be decoded before it.
+                        api.listener.on("cipher_key", () => {
+                            lastAnswerAt = Date.now();
+                            askForMissed(api);
+                        });
+                    }
                 }
 
                 // --- Friend events ---
@@ -295,6 +343,22 @@ export function registerListenCommand(program) {
                 if (opts.autoAccept) info("Auto-accept friend requests: ON");
                 if (controlServer) {
                     info(`Control endpoint: POST http://127.0.0.1:${controlServer.address().port}/send-file`);
+                }
+                if (backfillMs) {
+                    info(`Missed messages: last ${opts.backfill} min, checked every ${opts.backfillEvery} s`);
+                    // zca-js sends pings but never checks for an answer, so a socket that went quiet looks alive.
+                    // Three checks without an answer means it is not: leave, and let the supervisor start a new one.
+                    setInterval(() => {
+                        if (shuttingDown) return;
+                        if (Date.now() - lastAnswerAt > 3 * backfillEveryMs) {
+                            error(
+                                `Zalo has not answered for ${Math.round((Date.now() - lastAnswerAt) / 1000)} s. Exiting.`,
+                            );
+                            process.exit(EXIT_STALLED);
+                        }
+                        forgetOld(seen, Date.now() - 2 * backfillMs);
+                        askForMissed(getApi());
+                    }, backfillEveryMs);
                 }
             } catch (e) {
                 error(`Listen failed: ${e.message}`);
